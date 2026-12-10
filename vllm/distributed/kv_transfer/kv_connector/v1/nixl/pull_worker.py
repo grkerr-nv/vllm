@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pull-specific (READ) worker-side logic for the NIXL connector."""
 
+import functools
 import math
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -21,6 +23,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     ReqMeta,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import _is_attention_spec
+from vllm.distributed.nixl_utils import NixlBackendError
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
@@ -33,6 +36,9 @@ logger = init_logger(__name__)
 class NixlPullConnectorWorker(NixlBaseConnectorWorker):
     """Pull-specific (READ) worker logic."""
 
+    # Retries exclude the first attempt: 0 allows 1 attempt, 4 allow up to 5.
+    _read_submission_retries: int = 4
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -40,6 +46,12 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, engine_id, kv_cache_config)
+        retries = self.kv_transfer_config.get_from_extra_config(
+            "read_submission_retries", self._read_submission_retries
+        )
+        if type(retries) is not int or retries < 0:
+            raise ValueError("read_submission_retries must be a non-negative integer")
+        self._read_submission_retries = retries
         # Registration generation of each remote engine's loaded agent.
         self._remote_registration_generations: dict[EngineId, int] = {}
 
@@ -502,7 +514,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
 
         # Prepare transfer with Nixl.
         remote_xfer_side_handle = stage.xfer_side_handles[remote_rank]
-        handle = None
         try:
             local_descs = stage.local_descs
             assert local_descs is not None
@@ -517,17 +528,15 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     notif_id=notif_id,
                 )
                 return True
-            handle = self.nixl_wrapper.make_prepped_xfer(
-                "READ",
+            prep = functools.partial(
+                self._prep_read,
                 local_descs.handle,
                 local_block_descs_ids,
                 remote_xfer_side_handle,
                 remote_block_descs_ids,
                 notif_msg=notif_id,
             )
-
-            # Begin async xfer.
-            self.nixl_wrapper.transfer(handle)
+            handle = self._submit_read(request_id, prep(), prep)
 
             # Use handle to check completion in future step().
             self._recving_transfers[request_id].append(handle)
@@ -541,12 +550,61 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 dst_engine_id=dst_engine_id,
                 remote_rank=remote_rank,
             )
-            if not self._handle_failed_transfer(
-                request_id, handle, self._recv_failures, error=e
-            ):
-                assert handle is not None
-                self._recving_transfers[request_id].append(handle)
+            self._handle_failed_transfer(request_id, None, self._recv_failures, error=e)
             return False
+
+    def _prep_read(
+        self,
+        local_xfer_side_handle: int,
+        local_block_descs_ids: np.ndarray,
+        remote_xfer_side_handle: int,
+        remote_block_descs_ids: np.ndarray,
+        notif_msg: bytes = b"",
+    ) -> int:
+        return self.nixl_wrapper.make_prepped_xfer(
+            "READ",
+            local_xfer_side_handle,
+            local_block_descs_ids,
+            remote_xfer_side_handle,
+            remote_block_descs_ids,
+            notif_msg=notif_msg,
+        )
+
+    def _submit_read(
+        self, request_id: str, handle: int, reprep: Callable[[], int]
+    ) -> int:
+        """Start a prepared READ, retrying NIXL backend errors on a new handle.
+
+        A failed handle is released before `reprep` prepares its replacement,
+        and is never reposted. Retrying is safe for READs only, and relies on
+        NIXL's UCX backend (checked against NIXL 1.6.0): a failed post never
+        sends the completion notification, which goes out only after a
+        successful flush; and a retry from the same thread runs on the same
+        UCX endpoint, so its flush also waits for any reads a partial post
+        left in flight. Those reads write the same bytes as the retry.
+        """
+        max_attempts = 1 + self._read_submission_retries
+        for attempt in range(1, max_attempts + 1):
+            try:
+                self.nixl_wrapper.transfer(handle)
+                return handle
+            except Exception as error:
+                if not self._try_release_xfer_handle(request_id, handle):
+                    self._recving_transfers[request_id].append(handle)
+                    raise
+                if attempt == max_attempts or not isinstance(error, NixlBackendError):
+                    raise
+                logger.warning(
+                    "NIXL READ submission failed for request %s; "
+                    "retrying attempt %d/%d: %s",
+                    request_id,
+                    attempt + 1,
+                    max_attempts,
+                    error,
+                )
+                # A preparation error here keeps the backend error as context.
+                handle = reprep()
+        raise AssertionError("unreachable")
 
     def _read_blocks_mixed(
         self,
@@ -580,19 +638,26 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             (is_dram, local_dram_handle),
             (~is_dram, local_descs.handle),
         )
+        preps: list[Callable[[], int]] = []
+        for mask, local_handle in reads:
+            if mask.any():
+                assert local_handle is not None
+                preps.append(
+                    functools.partial(
+                        self._prep_read,
+                        local_handle,
+                        desc_pos[local_ids[mask]],
+                        remote_xfer_side_handle,
+                        remote_ids[mask],
+                    )
+                )
+
+        # Prepare every READ before posting any, so a preparation error leaves
+        # nothing in flight.
         handles: list[int] = []
         try:
-            for mask, local_handle in reads:
-                if mask.any():
-                    handles.append(
-                        self.nixl_wrapper.make_prepped_xfer(
-                            "READ",
-                            local_handle,
-                            desc_pos[local_ids[mask]],
-                            remote_xfer_side_handle,
-                            remote_ids[mask],
-                        )
-                    )
+            for prep in preps:
+                handles.append(prep())
         except Exception:
             for handle in handles:
                 if not self._try_release_xfer_handle(request_id, handle):
@@ -602,11 +667,12 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         self._pending_recv_notifs.setdefault(request_id, []).append(
             (notif_agent, notif_id)
         )
-        for i, handle in enumerate(handles):
+        for i, (handle, prep) in enumerate(zip(handles, preps)):
             try:
-                self.nixl_wrapper.transfer(handle)
+                handle = self._submit_read(request_id, handle, prep)
             except Exception:
-                for unstarted in handles[i:]:
+                # _submit_read disposed of its own handle; release the rest.
+                for unstarted in handles[i + 1 :]:
                     if not self._try_release_xfer_handle(request_id, unstarted):
                         self._recving_transfers[request_id].append(unstarted)
                 raise

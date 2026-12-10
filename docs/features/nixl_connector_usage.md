@@ -453,6 +453,20 @@ before selecting the cache layout and transfer mode.
 
 ### KV Load Failure Policy
 
+By default, the pull connector retries each READ submission up to four times if
+NIXL raises a backend error (five attempts total). Set
+`kv_connector_extra_config.read_submission_retries` on the engine issuing the
+READ to a non-negative integer. For example, add `"read_submission_retries": 0`
+to that engine's `kv_connector_extra_config` to apply the KV load failure policy
+after the first failed submission.
+
+Before retrying, the connector releases the failed transfer handle
+and prepares a new one. If release fails, it keeps the handle and its KV blocks
+until release succeeds, and does not retry. Descriptor preparation errors,
+other NIXL errors such as remote disconnects, and asynchronous completion
+errors are not retried. After submission attempts are exhausted, the
+configured KV load failure policy applies.
+
 The `kv_load_failure_policy` setting controls how the system handles failures when the decoder instance loads KV cache blocks from the prefiller instance:
 
 - **fail** (default): Immediately fail the request with an error when KV load fails. This prevents performance degradation by avoiding recomputation of prefill work on the decode instance.
