@@ -36,6 +36,7 @@ logger = init_logger(__name__)
 class NixlPullConnectorWorker(NixlBaseConnectorWorker):
     """Pull-specific (READ) worker logic."""
 
+    # Retries exclude the first attempt: 0 allows 1 attempt, 4 allow up to 5.
     _read_submission_retries: int = 4
 
     def __init__(
