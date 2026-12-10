@@ -260,10 +260,13 @@ class _BackendError(Exception):
 
 
 @pytest.mark.parametrize(
-    "transfer_errors,release_fails,posted,transfers,releases,tracked",
+    "extra_config,transfer_errors,release_fails,posted,transfers,releases,tracked",
     [
-        pytest.param([_BackendError()], False, True, [1, 2], [1], [2], id="recovers"),
         pytest.param(
+            {}, [_BackendError()], False, True, [1, 2], [1], [2], id="recovers"
+        ),
+        pytest.param(
+            {},
             [_BackendError()] * 5,
             False,
             False,
@@ -272,13 +275,36 @@ class _BackendError(Exception):
             [],
             id="exhausted",
         ),
-        pytest.param([_BackendError()], True, False, [1], [1], [1], id="release-fails"),
-        pytest.param([ValueError()], False, False, [1], [1], [], id="other-error"),
+        pytest.param(
+            {}, [_BackendError()], True, False, [1], [1], [1], id="release-fails"
+        ),
+        pytest.param({}, [ValueError()], False, False, [1], [1], [], id="other-error"),
+        pytest.param(
+            {"read_submission_retries": 0},
+            [_BackendError()],
+            False,
+            False,
+            [1],
+            [1],
+            [],
+            id="no-retries",
+        ),
+        pytest.param(
+            {"read_submission_retries": 1},
+            [_BackendError()] * 2,
+            False,
+            False,
+            [1, 2],
+            [1, 2],
+            [],
+            id="one-retry-exhausted",
+        ),
     ],
 )
 def test_read_submission_retries(
     default_vllm_config,
     dist_init,
+    extra_config,
     transfer_errors,
     release_fails,
     posted,
@@ -305,7 +331,9 @@ def test_read_submission_retries(
         patch(f"{_PULL_WORKER}.NixlBackendError", _BackendError),
     ):
         block_size = maybe_update_block_size(16)
-        config = create_vllm_config(block_size=block_size)
+        config = create_vllm_config(
+            block_size=block_size, kv_connector_extra_config=extra_config
+        )
         worker = FakeNixlConnectorWorker(
             config,
             "read-retry",

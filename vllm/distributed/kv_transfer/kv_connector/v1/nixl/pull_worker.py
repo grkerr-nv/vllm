@@ -32,11 +32,11 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-_READ_SUBMISSION_ATTEMPTS = 5
-
 
 class NixlPullConnectorWorker(NixlBaseConnectorWorker):
     """Pull-specific (READ) worker logic."""
+
+    _read_submission_retries: int = 4
 
     def __init__(
         self,
@@ -45,6 +45,12 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, engine_id, kv_cache_config)
+        retries = self.kv_transfer_config.get_from_extra_config(
+            "read_submission_retries", self._read_submission_retries
+        )
+        if type(retries) is not int or retries < 0:
+            raise ValueError("read_submission_retries must be a non-negative integer")
+        self._read_submission_retries = retries
         # Registration generation of each remote engine's loaded agent.
         self._remote_registration_generations: dict[EngineId, int] = {}
 
@@ -576,7 +582,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         UCX endpoint, so its flush also waits for any reads a partial post
         left in flight. Those reads write the same bytes as the retry.
         """
-        for attempt in range(1, _READ_SUBMISSION_ATTEMPTS + 1):
+        max_attempts = 1 + self._read_submission_retries
+        for attempt in range(1, max_attempts + 1):
             try:
                 self.nixl_wrapper.transfer(handle)
                 return handle
@@ -584,16 +591,14 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 if not self._try_release_xfer_handle(request_id, handle):
                     self._recving_transfers[request_id].append(handle)
                     raise
-                if attempt == _READ_SUBMISSION_ATTEMPTS or not isinstance(
-                    error, NixlBackendError
-                ):
+                if attempt == max_attempts or not isinstance(error, NixlBackendError):
                     raise
                 logger.warning(
                     "NIXL READ submission failed for request %s; "
                     "retrying attempt %d/%d: %s",
                     request_id,
                     attempt + 1,
-                    _READ_SUBMISSION_ATTEMPTS,
+                    max_attempts,
                     error,
                 )
                 # A preparation error here keeps the backend error as context.
